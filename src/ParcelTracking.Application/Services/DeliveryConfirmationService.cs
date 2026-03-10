@@ -1,0 +1,112 @@
+using Microsoft.EntityFrameworkCore;
+using ParcelTracking.Application.Abstractions;
+using ParcelTracking.Application.DTOs.DeliveryConfirmations;
+using ParcelTracking.Domain.Entities;
+using ParcelTracking.Domain.Enums;
+
+namespace ParcelTracking.Application.Services;
+
+public class DeliveryConfirmationService : IDeliveryConfirmationService
+{
+    private readonly IParcelTrackingDbContext _db;
+
+    public DeliveryConfirmationService(IParcelTrackingDbContext db)
+    {
+        _db = db;
+    }
+
+    public async Task<DeliveryConfirmationDto> CreateAsync(int parcelId, CreateDeliveryConfirmationRequest request)
+    {
+        var parcel = await _db.Parcels
+            .Include(p => p.RecipientAddress)
+            .FirstOrDefaultAsync(p => p.Id == parcelId);
+
+        if (parcel is null)
+            throw new InvalidOperationException($"Parcel with ID '{parcelId}' not found.");
+
+        if (parcel.Status != ParcelStatus.InTransit &&
+            parcel.Status != ParcelStatus.OutForDelivery)
+        {
+            throw new InvalidOperationException(
+                $"Cannot confirm delivery. Parcel status is '{parcel.Status}'. " +
+                "Parcel must be in 'InTransit' or 'OutForDelivery' status.");
+        }
+
+        var exists = await _db.DeliveryConfirmations
+            .AnyAsync(dc => dc.ParcelId == parcel.Id);
+
+        if (exists)
+            throw new InvalidOperationException("Delivery confirmation already exists for this parcel.");
+
+        var confirmation = new DeliveryConfirmation
+        {
+            ParcelId = parcel.Id,
+            ReceivedBy = request.ReceivedBy,
+            DeliveryLocation = request.DeliveryLocation,
+            SignatureImage = request.SignatureImage,
+            DeliveredAt = request.DeliveredAt,
+            CreatedAt = DateTimeOffset.UtcNow
+        };
+
+        var trackingEvent = new TrackingEvent
+        {
+            ParcelId = parcel.Id,
+            Timestamp = request.DeliveredAt,
+            EventType = EventType.Delivered,
+            Description = $"Delivered to {request.ReceivedBy} at {request.DeliveryLocation}",
+            LocationCity = parcel.RecipientAddress?.City,
+            LocationState = parcel.RecipientAddress?.State,
+            LocationCountry = parcel.RecipientAddress?.CountryCode,
+            DelayReason = null
+        };
+
+        _db.DeliveryConfirmations.Add(confirmation);
+        _db.TrackingEvents.Add(trackingEvent);
+
+        parcel.Status = ParcelStatus.Delivered;
+        parcel.ActualDeliveryDate = request.DeliveredAt;
+        parcel.UpdatedAt = DateTimeOffset.UtcNow;
+
+        await _db.SaveChangesAsync();
+
+        return new DeliveryConfirmationDto
+        {
+            Id = confirmation.Id,
+            TrackingNumber = parcel.TrackingNumber,
+            ReceivedBy = confirmation.ReceivedBy,
+            DeliveryLocation = confirmation.DeliveryLocation,
+            HasSignature = confirmation.SignatureImage is not null,
+            DeliveredAt = confirmation.DeliveredAt,
+            CreatedAt = confirmation.CreatedAt
+        };
+    }
+
+    public async Task<DeliveryConfirmationDetailDto?> GetDetailByParcelIdAsync(int parcelId)
+    {
+        var parcel = await _db.Parcels
+            .Include(p => p.DeliveryConfirmation)
+            .FirstOrDefaultAsync(p => p.Id == parcelId);
+
+        if (parcel?.DeliveryConfirmation is null)
+            return null;
+
+        var confirmation = parcel.DeliveryConfirmation;
+
+        var isOnTime =
+            parcel.EstimatedDeliveryDate.HasValue &&
+            confirmation.DeliveredAt.Date <= parcel.EstimatedDeliveryDate.Value.Date;
+
+        return new DeliveryConfirmationDetailDto
+        {
+            Id = confirmation.Id,
+            TrackingNumber = parcel.TrackingNumber,
+            ReceivedBy = confirmation.ReceivedBy ?? string.Empty,
+            DeliveryLocation = confirmation.DeliveryLocation ?? string.Empty,
+            SignatureImage = confirmation.SignatureImage,
+            DeliveredAt = confirmation.DeliveredAt,
+            EstimatedDeliveryDate = parcel.EstimatedDeliveryDate,
+            IsOnTime = isOnTime,
+            CreatedAt = confirmation.CreatedAt
+        };
+    }
+}
